@@ -10,6 +10,7 @@ final class UsageStore: ObservableObject {
     @Published private(set) var claudeStatusMessage: String?
     @Published private(set) var lastRefresh: Date = .distantPast
     @Published private(set) var isLoading = false
+    @Published private(set) var hasLoadedAtLeastOnce = false
     @Published private(set) var nextAutoRefreshAt: Date?
     @Published var now = Date()
     @Published var viewMode: UsageViewMode = .simple {
@@ -108,10 +109,13 @@ final class UsageStore: ObservableObject {
         if let claudeValue = combined.claude.value {
             claudeSnapshot = claudeValue
             claudeStatusMessage = claudeValue.statusMessage
+        } else if let claudeError = combined.claude.errorMessage {
+            claudeStatusMessage = claudeError
         }
         claudeError = combined.claude.errorMessage
         lastRefresh = combined.loadedAt
         isLoading = false
+        hasLoadedAtLeastOnce = codexSnapshot != nil || claudeSnapshot != nil
         scheduleNextAutoRefresh()
         onCodexChange?(codexSnapshot)
         onClaudeChange?(claudeSnapshot)
