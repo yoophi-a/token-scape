@@ -1,6 +1,6 @@
 import Foundation
 
-public typealias ClaudeOAuthHTTPPerform = (URLRequest) -> (data: Data?, response: HTTPURLResponse?, error: Error?)
+public typealias ClaudeOAuthHTTPPerform = @Sendable (URLRequest) async -> (data: Data?, response: HTTPURLResponse?, error: Error?)
 
 public struct ClaudeOAuthUsageReader {
     private let tokenProvider: () throws -> String
@@ -91,7 +91,7 @@ public struct ClaudeOAuthUsageReader {
             )
         }
 
-        let usageResponse = requestJSON(url: "https://api.anthropic.com/api/oauth/usage", token: token)
+        let usageResponse = requestJSONSync(url: "https://api.anthropic.com/api/oauth/usage", token: token)
         guard let usageJSON = usageResponse.json else {
             let statusMessage = failureStatusMessage(for: usageResponse, forceRefresh: forceRefresh)
             saveFailure(message: statusMessage, now: now, retryAfter: retryDelay(for: usageResponse))
@@ -220,7 +220,7 @@ public struct ClaudeOAuthUsageReader {
     }
 
     private func fetchPlanName(token: String, now: Date) -> String? {
-        let accountResponse = requestJSON(url: "https://api.anthropic.com/api/oauth/account", token: token)
+        let accountResponse = requestJSONSync(url: "https://api.anthropic.com/api/oauth/account", token: token)
         guard let accountJSON = accountResponse.json,
               let planName = parsePlanName(accountJSON)
         else {
@@ -337,7 +337,22 @@ public struct ClaudeOAuthUsageReader {
         }
     }
 
-    private func requestJSON(url: String, token: String) -> OAuthHTTPResult {
+    private func requestJSONSync(url: String, token: String) -> OAuthHTTPResult {
+        let semaphore = DispatchSemaphore(value: 0)
+        let state = OAuthHTTPResultState()
+        let httpPerform = self.httpPerform
+
+        Task {
+            let result = await Self.requestJSON(url: url, token: token, httpPerform: httpPerform)
+            state.value = result
+            semaphore.signal()
+        }
+
+        _ = semaphore.wait(timeout: .now() + 10)
+        return state.value
+    }
+
+    private static func requestJSON(url: String, token: String, httpPerform: ClaudeOAuthHTTPPerform) async -> OAuthHTTPResult {
         guard let url = URL(string: url) else {
             return OAuthHTTPResult(json: nil, kind: .invalidResponse, message: "URL 오류")
         }
@@ -346,7 +361,7 @@ public struct ClaudeOAuthUsageReader {
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         request.setValue("oauth-2025-04-20", forHTTPHeaderField: "anthropic-beta")
 
-        let (data, response, error) = httpPerform(request)
+        let (data, response, error) = await httpPerform(request)
 
         if let error {
             return OAuthHTTPResult(json: nil, kind: .transport, message: networkErrorMessage(error))
@@ -376,16 +391,13 @@ public struct ClaudeOAuthUsageReader {
         { request in
             var request = request
             request.timeoutInterval = timeout
-            let result = OAuthHTTPResultBox()
-            let semaphore = DispatchSemaphore(value: 0)
-            session.dataTask(with: request) { data, response, error in
-                defer { semaphore.signal() }
 
-                result.value = (data, response as? HTTPURLResponse, error)
-            }.resume()
-
-            _ = semaphore.wait(timeout: .now() + timeout + 1)
-            return result.value
+            do {
+                let (data, response) = try await session.data(for: request)
+                return (data, response as? HTTPURLResponse, nil)
+            } catch {
+                return (nil, nil, error)
+            }
         }
     }
 
@@ -497,15 +509,15 @@ private struct OAuthHTTPResult {
     }
 }
 
-private final class OAuthHTTPResultBox: @unchecked Sendable {
+private final class OAuthHTTPResultState: @unchecked Sendable {
     private let lock = NSLock()
-    private var storedValue: (data: Data?, response: HTTPURLResponse?, error: Error?)
+    private var storedValue: OAuthHTTPResult
 
     init() {
-        storedValue = (nil, nil, URLError(.timedOut))
+        storedValue = OAuthHTTPResult(json: nil, kind: .timeout, message: "타임아웃")
     }
 
-    var value: (data: Data?, response: HTTPURLResponse?, error: Error?) {
+    var value: OAuthHTTPResult {
         get {
             lock.lock()
             defer { lock.unlock() }
