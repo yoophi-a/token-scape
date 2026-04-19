@@ -219,6 +219,27 @@ private func cacheDateString(_ date: Date) -> String {
     return formatter.string(from: date)
 }
 
+private final class LockedCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: Int
+
+    init(_ initialValue: Int = 0) {
+        storage = initialValue
+    }
+
+    func increment() {
+        lock.lock()
+        storage += 1
+        lock.unlock()
+    }
+
+    var value: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage
+    }
+}
+
 runner.test("LoadUsageDashboardUseCase loads both sources independently") {
     let useCase = LoadUsageDashboardUseCase(
         codexReader: StubCodexReader(snapshot: codexSnapshot, error: nil),
@@ -302,7 +323,7 @@ runner.test("ClaudeOAuthUsageReader treats auth failures as manual refresh only"
         let directory = try temporaryDirectory("oauth-auth-\(status)")
         defer { try? FileManager.default.removeItem(at: directory) }
 
-        var calls = 0
+        let calls = LockedCounter()
         var tokenCalls = 0
         let reader = ClaudeOAuthUsageReader(
             cacheURL: directory.appendingPathComponent("token-scope-oauth-usage.json"),
@@ -313,7 +334,7 @@ runner.test("ClaudeOAuthUsageReader treats auth failures as manual refresh only"
             freshCacheAge: 0,
             retryInterval: 300,
             httpPerform: { _ in
-                calls += 1
+                calls.increment()
                 return (nil, httpResponse(status: status), nil)
             }
         )
@@ -325,7 +346,7 @@ runner.test("ClaudeOAuthUsageReader treats auth failures as manual refresh only"
         try runner.expect(first.limits == nil, "auth failure should not produce fresh limits")
         try runner.expect(first.statusMessage?.contains("재인증 필요") == true, "auth failure should request re-auth")
         try runner.expect(second.statusMessage?.contains("재인증 필요") == true, "stored auth failure should remain manual")
-        try runner.expect(calls == 2, "non-force retry should be skipped, force refresh should call API")
+        try runner.expect(calls.value == 2, "non-force retry should be skipped, force refresh should call API")
         try runner.expect(tokenCalls == 2, "non-force manual-refresh state should skip token lookup")
         try runner.expect(forced.statusMessage?.contains("재인증 필요") == true, "forced auth failure should still request re-auth")
     }
@@ -335,14 +356,14 @@ runner.test("ClaudeOAuthUsageReader honors numeric and HTTP-date retry-after") {
     let numericDirectory = try temporaryDirectory("oauth-429-numeric")
     defer { try? FileManager.default.removeItem(at: numericDirectory) }
 
-    var numericCalls = 0
+    let numericCalls = LockedCounter()
     let numericReader = ClaudeOAuthUsageReader(
         cacheURL: numericDirectory.appendingPathComponent("token-scope-oauth-usage.json"),
         tokenProvider: { "token" },
         freshCacheAge: 0,
         retryInterval: 300,
         httpPerform: { _ in
-            numericCalls += 1
+            numericCalls.increment()
             return (nil, httpResponse(status: 429, headers: ["Retry-After": "30"]), nil)
         }
     )
@@ -351,20 +372,20 @@ runner.test("ClaudeOAuthUsageReader honors numeric and HTTP-date retry-after") {
     let skipped = numericReader.loadWithStatus(now: now.addingTimeInterval(29))
     _ = numericReader.loadWithStatus(now: now.addingTimeInterval(31))
 
-    try runner.expect(numericCalls == 2, "numeric Retry-After should skip requests until the delay passes")
+    try runner.expect(numericCalls.value == 2, "numeric Retry-After should skip requests until the delay passes")
     try runner.expect(skipped.statusMessage?.contains("후 재시도") == true, "skipped retry should explain the delay")
 
     let dateDirectory = try temporaryDirectory("oauth-429-date")
     defer { try? FileManager.default.removeItem(at: dateDirectory) }
 
-    var dateCalls = 0
+    let dateCalls = LockedCounter()
     let dateReader = ClaudeOAuthUsageReader(
         cacheURL: dateDirectory.appendingPathComponent("token-scope-oauth-usage.json"),
         tokenProvider: { "token" },
         freshCacheAge: 0,
         retryInterval: 300,
         httpPerform: { _ in
-            dateCalls += 1
+            dateCalls.increment()
             return (nil, httpResponse(status: 429, headers: ["Retry-After": httpDate(Date().addingTimeInterval(30))]), nil)
         }
     )
@@ -372,21 +393,21 @@ runner.test("ClaudeOAuthUsageReader honors numeric and HTTP-date retry-after") {
     _ = dateReader.loadWithStatus(now: now)
     _ = dateReader.loadWithStatus(now: now.addingTimeInterval(20))
 
-    try runner.expect(dateCalls == 1, "HTTP-date Retry-After should also skip early automatic retries")
+    try runner.expect(dateCalls.value == 1, "HTTP-date Retry-After should also skip early automatic retries")
 }
 
 runner.test("ClaudeOAuthUsageReader uses default retry interval for server and transport failures") {
     let directory = try temporaryDirectory("oauth-retry-default")
     defer { try? FileManager.default.removeItem(at: directory) }
 
-    var calls = 0
+    let calls = LockedCounter()
     let reader = ClaudeOAuthUsageReader(
         cacheURL: directory.appendingPathComponent("token-scope-oauth-usage.json"),
         tokenProvider: { "token" },
         freshCacheAge: 0,
         retryInterval: 120,
         httpPerform: { _ in
-            calls += 1
+            calls.increment()
             return (nil, httpResponse(status: 500), nil)
         }
     )
@@ -395,7 +416,7 @@ runner.test("ClaudeOAuthUsageReader uses default retry interval for server and t
     _ = reader.loadWithStatus(now: now.addingTimeInterval(60))
     _ = reader.loadWithStatus(now: now.addingTimeInterval(121))
 
-    try runner.expect(calls == 2, "server failures should wait for the configured retry interval")
+    try runner.expect(calls.value == 2, "server failures should wait for the configured retry interval")
 }
 
 runner.test("ClaudeOAuthUsageReader surfaces offline transport status") {
@@ -428,14 +449,14 @@ runner.test("ClaudeOAuthUsageReader uses fresh plan cache without account reques
     ]
     try JSONSerialization.data(withJSONObject: planPayload).write(to: planCacheURL)
 
-    var accountCalls = 0
+    let accountCalls = LockedCounter()
     let reader = ClaudeOAuthUsageReader(
         cacheURL: directory.appendingPathComponent("token-scope-oauth-usage.json"),
         tokenProvider: { "token" },
         freshCacheAge: 0,
         httpPerform: { request in
             if request.url?.path.contains("/account") == true {
-                accountCalls += 1
+                accountCalls.increment()
                 return (nil, httpResponse(status: 500, url: request.url!.absoluteString), nil)
             }
 
@@ -446,7 +467,7 @@ runner.test("ClaudeOAuthUsageReader uses fresh plan cache without account reques
     let result = reader.loadWithStatus(now: now)
 
     try runner.expect(result.limits?.planName == "Max 5x", "fresh plan cache should be used")
-    try runner.expect(accountCalls == 0, "fresh plan cache should avoid account API calls")
+    try runner.expect(accountCalls.value == 0, "fresh plan cache should avoid account API calls")
 }
 
 runner.test("ClaudeOAuthUsageReader preserves existing plan when account lookup fails") {
@@ -484,7 +505,7 @@ runner.test("ClaudeOAuthUsageReader stores token failures as manual refresh only
     defer { try? FileManager.default.removeItem(at: directory) }
 
     var tokenCalls = 0
-    var networkCalls = 0
+    let networkCalls = LockedCounter()
     let reader = ClaudeOAuthUsageReader(
         cacheURL: directory.appendingPathComponent("token-scope-oauth-usage.json"),
         tokenProvider: {
@@ -493,7 +514,7 @@ runner.test("ClaudeOAuthUsageReader stores token failures as manual refresh only
         },
         freshCacheAge: 0,
         httpPerform: { _ in
-            networkCalls += 1
+            networkCalls.increment()
             return (nil, httpResponse(status: 200), nil)
         }
     )
@@ -504,7 +525,7 @@ runner.test("ClaudeOAuthUsageReader stores token failures as manual refresh only
     try runner.expect(first.statusMessage?.contains("토큰 없음") == true, "missing token should be surfaced")
     try runner.expect(second.statusMessage?.contains("토큰 없음") == true, "stored token failure should be reused")
     try runner.expect(tokenCalls == 1, "stored manual-refresh token failure should skip token lookup")
-    try runner.expect(networkCalls == 0, "token failures should not call the API")
+    try runner.expect(networkCalls.value == 0, "token failures should not call the API")
 }
 
 runner.test("ClaudeUsageBlockComputer splits entries on window boundaries") {
